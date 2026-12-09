@@ -1,6 +1,7 @@
 import { bookService } from '../../services/bookService';
 import { toast } from 'react-hot-toast';
 import { openStaticWikidataSeriesModal } from '../../utils/openStaticWikidataSeries';
+import { openLocalCatalogSeriesModal } from '../../utils/openLocalCatalogSeries';
 import {
   attributeBookToSeries,
   evaluateOwnedSeriesForDisplay,
@@ -519,6 +520,11 @@ const BookActions = {
   // Fonction pour gérer le clic sur un item (livre ou série)
   async handleItemClick(item, actions) {
     const { setSelectedSeries, setShowSeriesModal, setSelectedBook, setShowBookModal } = actions;
+
+    if (item.isSeriesCard && item.isLocalCatalogCard) {
+      await openLocalCatalogSeriesModal(item, setSelectedSeries, setShowSeriesModal);
+      return;
+    }
 
     if (item.isSeriesCard && item.wikidata_qid && item.isStaticWikidataCard) {
       await openStaticWikidataSeriesModal(item, setSelectedSeries, setShowSeriesModal);

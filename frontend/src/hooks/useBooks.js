@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import BookActions from '../components/books/BookActions';
 import { openStaticWikidataSeriesModal } from '../utils/openStaticWikidataSeries';
+import { openLocalCatalogSeriesModal } from '../utils/openLocalCatalogSeries';
 
 // Hook personnalisé pour gérer l'état des livres
 export const useBooks = () => {
@@ -30,6 +31,10 @@ export const useBooks = () => {
 
   // Fonction pour gérer le clic sur un item (livre ou série)
   const handleItemClick = async (item, seriesActions) => {
+    if (item.isSeriesCard && item.isLocalCatalogCard) {
+      await openLocalCatalogSeriesModal(item, seriesActions.setSelectedSeries, seriesActions.setShowSeriesModal);
+      return;
+    }
     if (item.isSeriesCard && item.wikidata_qid && item.isStaticWikidataCard) {
       await openStaticWikidataSeriesModal(item, seriesActions.setSelectedSeries, seriesActions.setShowSeriesModal);
       return;

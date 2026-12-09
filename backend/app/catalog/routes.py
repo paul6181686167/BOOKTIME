@@ -352,6 +352,31 @@ def search_catalog(
     return {"books": matched[:limit], "source": "json_cache"}
 
 
+@router.get("/local/search")
+def search_local_catalog(
+    q: str = Query(..., min_length=2, max_length=200),
+    limit: int = Query(20, ge=1, le=40),
+):
+    """Recherche dans le catalogue SQLite de cette machine."""
+    from . import local_catalog_sqlite as local_cat
+
+    return local_cat.search_catalog(q, limit)
+
+
+@router.get("/local/series/{qid}")
+def get_local_catalog_series(qid: str):
+    """Fiche complète (tomes compris) d'une entrée du catalogue local."""
+    from . import local_catalog_sqlite as local_cat
+
+    key = (qid or "").strip()
+    if not key or len(key) > 80:
+        raise HTTPException(status_code=400, detail="Identifiant invalide")
+    row = local_cat.get_series_detail(key)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Série absente du catalogue local")
+    return row
+
+
 @router.get("/stats")
 def get_catalog_stats(current_user: dict = Depends(get_current_user)):
     """Statistiques du catalogue."""

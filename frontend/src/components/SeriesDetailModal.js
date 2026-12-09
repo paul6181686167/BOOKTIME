@@ -1033,7 +1033,8 @@ const SeriesDetailModal = ({
       if (cancelled) return;
       await loadReadingPreferencesForSeries();
       if (cancelled) return;
-      if (!enrichedSeries?.referenceFound || series.fromStaticWikidata) {
+      const localHasVolumes = series.fromLocalCatalog && (series.books || []).length > 0;
+      if (!localHasVolumes && (!enrichedSeries?.referenceFound || series.fromStaticWikidata)) {
         await loadOLSeriesBooks();
       }
       if (cancelled) return;

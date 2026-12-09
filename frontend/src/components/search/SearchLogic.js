@@ -16,10 +16,13 @@ import { calculateRelevanceScore, getRelevanceLevel } from './RelevanceEngine';
 import { API_BASE_URL } from '../../config/environment';
 import { displayBookTitleFrFirst, mergeOpenLibraryBooksByVolume } from '../../utils/openLibraryBookDisplay';
 import { openStaticWikidataSeriesModal } from '../../utils/openStaticWikidataSeries';
+import { openLocalCatalogSeriesModal } from '../../utils/openLocalCatalogSeries';
 import { buildOwnershipIndex, isBookOwned } from '../../utils/bookOwnership';
+import { normalizeTitleKey } from '../../utils/sourceMerge';
 import {
   dedupeWikidataStaticSeriesOverOpenLibrary,
   dedupeSeriesCardsByName,
+  dropSecondaryDuplicatesOfLocalCatalog,
   inferCategoryFromWikidataSearchEntry,
 } from '../../utils/searchSourcePipeline';
 import {
@@ -61,6 +64,43 @@ function fetchWithTimeout(url, options = {}, timeoutMs = OL_CLIENT_TIMEOUT_MS) {
     clearTimeout(timer);
     if (parent) parent.removeEventListener('abort', onParentAbort);
   });
+}
+
+function cardsFromLocalCatalog(rows) {
+  return (rows || []).map((entry, i) => ({
+    isSeriesCard: true,
+    isLocalCatalogCard: true,
+    fromLocalCatalog: true,
+    local_catalog_qid: entry.qid,
+    wikidata_qid: typeof entry.qid === 'string' && entry.qid.startsWith('Q') ? entry.qid : undefined,
+    id: `series_local_${entry.qid || i}`,
+    name: entry.name,
+    author: entry.author || '',
+    category: entry.category || 'roman',
+    cover_url: entry.cover_url || null,
+    totalBooks: entry.totalBooks || 1,
+    books: [],
+    description: entry.description || 'Catalogue local',
+    genre: entry.genre || '',
+    first_published: entry.first_published || '',
+    relevanceScore: entry.relevanceScore || 130000 - i * 10,
+    fromOpenLibrary: false,
+  }));
+}
+
+async function fetchLocalCatalogSpotlight(query, token, backendUrl, signal) {
+  try {
+    const res = await fetch(
+      `${backendUrl}/api/catalog/local/search?q=${encodeURIComponent(query.trim())}&limit=20`,
+      { headers: token ? { Authorization: `Bearer ${token}` } : {}, signal }
+    );
+    if (!res.ok) return [];
+    const data = await res.json();
+    if (data?.indexing) return [];
+    return cardsFromLocalCatalog(data?.results);
+  } catch {
+    return [];
+  }
 }
 
 async function fetchWikidataSpotlight(query, token, backendUrl, signal) {
@@ -230,8 +270,10 @@ export const searchOpenLibrary = async (query, {
   // Cartes curées locales : disponibles même si le backend/OL est down
   const applyCuratedFallback = (extra = []) => {
     const curated = generateSeriesCardsForSearch(query, []) || [];
-    let results = dedupeSeriesCardsByName(
-      dedupeWikidataStaticSeriesOverOpenLibrary([...curated, ...extra])
+    let results = dropSecondaryDuplicatesOfLocalCatalog(
+      dedupeSeriesCardsByName(
+        dedupeWikidataStaticSeriesOverOpenLibrary([...curated, ...extra])
+      )
     );
     if (isStale()) return results;
     setOpenLibraryResults(results);
@@ -261,7 +303,8 @@ export const searchOpenLibrary = async (query, {
     'Content-Type': 'application/json',
   };
 
-  // 2) Catalogue étendu + Wikidata (backend local) + OL (lent) en parallèle
+  // 2) Catalogue SQLite d'abord, puis étendu + Wikidata. OL arrive ensuite, sans doublon.
+  const localPromise = fetchLocalCatalogSpotlight(query, token, backendUrl, controller.signal);
   const expPromise = fetchExpandedSpotlight(query, controller.signal).catch(() => []);
   const wdRace = Promise.race([
     fetchWikidataSpotlight(query, token, backendUrl, controller.signal),
@@ -276,15 +319,17 @@ export const searchOpenLibrary = async (query, {
     OL_CLIENT_TIMEOUT_MS
   );
 
+  let localSpotlight = [];
   let wikidataSpotlight = [];
   let wikidataMatcher = () => null;
 
   try {
-    const [expandedSpotlight, wd] = await Promise.all([expPromise, wdRace]);
+    const [localRows, expandedSpotlight, wd] = await Promise.all([localPromise, expPromise, wdRace]);
     if (!isStale()) {
+      localSpotlight = localRows || [];
       wikidataSpotlight = [...(expandedSpotlight || []), ...(wd.wikidataSpotlight || [])];
       wikidataMatcher = wd.wikidataMatcher || (() => null);
-      const merged = applyCuratedFallback(wikidataSpotlight);
+      const merged = applyCuratedFallback([...localSpotlight, ...wikidataSpotlight]);
       setSearchLoading(false);
       if (merged.length > 0) toastOnce(`${merged.length} résultat(s) trouvé(s)`);
     }
@@ -303,7 +348,7 @@ export const searchOpenLibrary = async (query, {
     if (isStale()) return;
 
     if (!response?.ok) {
-      const results = applyCuratedFallback(wikidataSpotlight);
+      const results = applyCuratedFallback([...localSpotlight, ...wikidataSpotlight]);
       if (results.length === 0) toastOnce('Aucun résultat trouvé', 'error');
       return;
     }
@@ -312,7 +357,7 @@ export const searchOpenLibrary = async (query, {
     if (isStale()) return;
 
     if (data.source_unavailable || !(data.books || []).length) {
-      const results = applyCuratedFallback(wikidataSpotlight);
+      const results = applyCuratedFallback([...localSpotlight, ...wikidataSpotlight]);
       if (results.length === 0) {
         toastOnce(
           data.source_unavailable
@@ -355,11 +400,23 @@ export const searchOpenLibrary = async (query, {
     const seriesGroups = new Map();
     const attributedIds = new Set();
     const querySeries = findCuratedSeriesByQuery(query);
+    const localByName = new Map(
+      localSpotlight
+        .filter((card) => card.isSeriesCard)
+        .map((card) => [normalizeTitleKey(card.name), card])
+    );
 
     enriched.forEach((book) => {
       let attr = attributeBookToSeries(book, { wikidataMatcher });
       if (!attr && querySeries) attr = attachBookToQuerySeries(book, querySeries);
       if (!attr) return;
+      const localCard = localByName.get(normalizeTitleKey(attr.seriesName));
+      if (localCard) {
+        if (!localCard.cover_url && book.cover_url) localCard.cover_url = book.cover_url;
+        if (!localCard.author && book.author) localCard.author = book.author;
+        if (book.ol_key) attributedIds.add(book.ol_key);
+        return;
+      }
       if (!seriesGroups.has(attr.seriesKey)) seriesGroups.set(attr.seriesKey, { attr, books: [] });
       seriesGroups.get(attr.seriesKey).books.push(book);
       if (book.ol_key) attributedIds.add(book.ol_key);
@@ -445,6 +502,7 @@ export const searchOpenLibrary = async (query, {
     // ── 6. Séries de la base statique ──
     const allSeriesNames = new Set([
       ...seriesCards.map((c) => (c.name || '').toLowerCase()),
+      ...localSpotlight.map((c) => (c.name || '').toLowerCase()),
       ...wikidataSpotlight.map((c) => (c.name || '').toLowerCase()),
     ]);
     const staticSeriesCards = generateSeriesCardsForSearch(query, data.books) || [];
@@ -455,6 +513,7 @@ export const searchOpenLibrary = async (query, {
     // ── 7–8. Livres individuels + fusion ──
     const standaloneBooks = enriched.filter((b) => !attributedIds.has(b.ol_key));
     let finalResults = [
+      ...localSpotlight,
       ...seriesCards,
       ...dedupedStatic,
       ...wikidataSpotlight,
@@ -462,6 +521,7 @@ export const searchOpenLibrary = async (query, {
     ];
     finalResults = dedupeWikidataStaticSeriesOverOpenLibrary(finalResults);
     finalResults = dedupeSeriesCardsByName(finalResults);
+    finalResults = dropSecondaryDuplicatesOfLocalCatalog(finalResults);
 
     if (isStale()) return;
     setOpenLibraryResults(finalResults);
@@ -475,7 +535,7 @@ export const searchOpenLibrary = async (query, {
   } catch (error) {
     if (isStale() || error?.name === 'AbortError') return;
     logger.error('Erreur recherche Open Library (arrière-plan):', error);
-    const results = applyCuratedFallback(wikidataSpotlight);
+    const results = applyCuratedFallback([...localSpotlight, ...wikidataSpotlight]);
     if (results.length === 0) toastOnce('Aucun résultat trouvé', 'error');
   } finally {
     if (!isStale()) setSearchLoading(false);
@@ -665,6 +725,10 @@ export const backToLibrary = (setIsSearchMode, setOpenLibraryResults, setLastSea
 
 // Gestionnaire de clic sur série pour afficher la fiche dédiée
 export const handleSeriesClick = async (series, setSelectedSeries, setShowSeriesModal) => {
+  if (series.isLocalCatalogCard) {
+    await openLocalCatalogSeriesModal(series, setSelectedSeries, setShowSeriesModal);
+    return;
+  }
   if (series.wikidata_qid && series.isStaticWikidataCard) {
     await openStaticWikidataSeriesModal(series, setSelectedSeries, setShowSeriesModal);
     return;

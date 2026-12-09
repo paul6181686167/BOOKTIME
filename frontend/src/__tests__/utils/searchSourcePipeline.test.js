@@ -1,6 +1,7 @@
 import {
   dedupeWikidataStaticSeriesOverOpenLibrary,
   dedupeSeriesCardsByName,
+  dropSecondaryDuplicatesOfLocalCatalog,
   inferCategoryFromWikidataSearchEntry,
 } from '../../utils/searchSourcePipeline';
 
@@ -75,5 +76,48 @@ describe('searchSourcePipeline', () => {
     expect(kept.cover_url).toBe('cover.jpg'); // couverture récupérée
     expect(kept.totalBooks).toBe(3); // total le plus élevé
     expect(out.find((x) => !x.isSeriesCard)).toBeDefined(); // le livre est conservé
+  });
+
+  test('le catalogue local gagne sur Wikidata et retire le livre Open Library du même titre', () => {
+    const local = {
+      isSeriesCard: true,
+      isLocalCatalogCard: true,
+      local_catalog_qid: 'Q1',
+      wikidata_qid: 'Q1',
+      name: 'Harry Potter',
+      author: 'J. K. Rowling',
+      cover_url: null,
+      relevanceScore: 130000,
+    };
+    const wd = {
+      isSeriesCard: true,
+      isStaticWikidataCard: true,
+      wikidata_qid: 'Q1',
+      name: 'Harry Potter',
+      author: 'J. K. Rowling',
+      cover_url: 'wd-cover.jpg',
+      relevanceScore: 45000,
+    };
+    const sameBook = {
+      id: 'ol_hp',
+      title: 'Harry Potter',
+      author: 'J. K. Rowling',
+      isFromOpenLibrary: true,
+    };
+    const otherBook = {
+      id: 'ol_other',
+      title: 'Autre livre',
+      author: 'Quelqu’un',
+      isFromOpenLibrary: true,
+    };
+    let out = dedupeWikidataStaticSeriesOverOpenLibrary([local, wd, sameBook, otherBook]);
+    out = dedupeSeriesCardsByName(out);
+    out = dropSecondaryDuplicatesOfLocalCatalog(out);
+    const series = out.filter((item) => item.isSeriesCard);
+    expect(series).toHaveLength(1);
+    expect(series[0].isLocalCatalogCard).toBe(true);
+    expect(series[0].cover_url).toBe('wd-cover.jpg');
+    expect(out.find((item) => item.id === 'ol_hp')).toBeUndefined();
+    expect(out.find((item) => item.id === 'ol_other')).toBeDefined();
   });
 });

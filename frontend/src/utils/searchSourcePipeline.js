@@ -1,5 +1,5 @@
 /**
- * Pipeline recherche / sources : priorités **Wikidata > Open Library > Google Books**
+ * Pipeline recherche / sources : priorités **catalogue local > Wikidata > Open Library > Google Books**
  * (aligné sur `sourceMerge.js` pour la modale série ; ici : cartes recherche + quotas partagés).
  */
 
@@ -40,8 +40,9 @@ export function dedupeWikidataStaticSeriesOverOpenLibrary(finalResults) {
   if (wdByKey.size === 0) return finalResults;
 
   // Récupérer couverture / tomes des doublons non-WD vers la carte WD correspondante.
+  // Le catalogue local n'est pas une source à absorber : il reste prioritaire.
   finalResults.forEach((item) => {
-    if (!item?.isSeriesCard || item.isStaticWikidataCard) return;
+    if (!item?.isSeriesCard || item.isStaticWikidataCard || item.isLocalCatalogCard) return;
     const wd = wdByKey.get(seriesCardDedupKey(item));
     if (!wd) return;
     if (!wd.cover_url && item.cover_url) wd.cover_url = item.cover_url;
@@ -51,7 +52,7 @@ export function dedupeWikidataStaticSeriesOverOpenLibrary(finalResults) {
   });
 
   return finalResults.filter((item) => {
-    if (!item?.isSeriesCard || item.isStaticWikidataCard) return true;
+    if (!item?.isSeriesCard || item.isStaticWikidataCard || item.isLocalCatalogCard) return true;
     const k = seriesCardDedupKey(item);
     return !wdByKey.has(k);
   });
@@ -60,7 +61,8 @@ export function dedupeWikidataStaticSeriesOverOpenLibrary(finalResults) {
 /**
  * Déduplication finale des cartes série par NOM normalisé (indépendamment de l'auteur).
  * Garantit une seule carte par série, même si plusieurs sources la produisent
- * (curé + Wikidata + saga + heuristique). Priorité : Wikidata, sinon meilleur relevanceScore.
+ * (catalogue local + curé + Wikidata + saga + heuristique).
+ * Priorité : catalogue local, puis Wikidata, sinon meilleur relevanceScore.
  * La couverture, les tomes et le total le plus élevé sont reportés sur la carte conservée.
  *
  * @param {object[]} results résultats mélangés (séries + livres)
@@ -69,10 +71,12 @@ export function dedupeWikidataStaticSeriesOverOpenLibrary(finalResults) {
 export function dedupeSeriesCardsByName(results) {
   if (!Array.isArray(results) || results.length === 0) return results;
 
+  const sourceRank = (card) => (card.isLocalCatalogCard ? 2 : card.isStaticWikidataCard ? 1 : 0);
+
   const isBetter = (candidate, current) => {
-    const candWd = !!candidate.isStaticWikidataCard;
-    const curWd = !!current.isStaticWikidataCard;
-    if (candWd !== curWd) return candWd; // Wikidata prioritaire
+    const candRank = sourceRank(candidate);
+    const curRank = sourceRank(current);
+    if (candRank !== curRank) return candRank > curRank;
     return (candidate.relevanceScore || 0) > (current.relevanceScore || 0);
   };
 
@@ -115,6 +119,75 @@ export function dedupeSeriesCardsByName(results) {
     typeof entry === 'string' ? winnerByName.get(entry) : entry
   );
   return [...dedupedSeries, ...nonSeries];
+}
+
+function localBookKey(item) {
+  const title = item?.title || item?.display_title || item?.name || '';
+  const author = item?.author || '';
+  return `${normalizeTitleKey(title)}|${normalizeTitleKey(author).slice(0, 48)}`;
+}
+
+/**
+ * Retire Wikidata / Open Library quand le catalogue local a déjà la même série
+ * (même nom, ou même qid) ou le même livre (titre + auteur).
+ * Une couverture manquante sur la fiche locale est reprise de la carte retirée.
+ *
+ * @param {object[]} results
+ * @returns {object[]}
+ */
+export function dropSecondaryDuplicatesOfLocalCatalog(results) {
+  if (!Array.isArray(results) || results.length === 0) return results;
+
+  const localSeriesNames = new Map();
+  const localQids = new Set();
+  const localBookKeys = new Set();
+  results.forEach((item) => {
+    if (!item?.isLocalCatalogCard) return;
+    const nameKey = normalizeTitleKey(item.name || item.title || '');
+    if (item.isSeriesCard && nameKey && !localSeriesNames.has(nameKey)) {
+      localSeriesNames.set(nameKey, item);
+    }
+    if (!item.isSeriesCard && nameKey) localBookKeys.add(localBookKey(item));
+    const qid = item.local_catalog_qid || item.wikidata_qid;
+    if (qid) localQids.add(String(qid));
+  });
+  if (localSeriesNames.size === 0 && localQids.size === 0 && localBookKeys.size === 0) {
+    return results;
+  }
+
+  const absorb = (local, other) => {
+    if (!local || !other) return;
+    if (!local.cover_url && other.cover_url) local.cover_url = other.cover_url;
+    if ((!Array.isArray(local.books) || local.books.length === 0) && Array.isArray(other.books) && other.books.length) {
+      local.books = other.books;
+    }
+    if (!local.author && other.author) local.author = other.author;
+  };
+
+  return results.filter((item) => {
+    if (item?.isLocalCatalogCard) return true;
+    const qid = item?.wikidata_qid || item?.local_catalog_qid;
+    if (qid && localQids.has(String(qid))) {
+      const local = results.find(
+        (row) => row?.isLocalCatalogCard && String(row.local_catalog_qid || row.wikidata_qid) === String(qid)
+      );
+      absorb(local, item);
+      return false;
+    }
+    if (item?.isSeriesCard) {
+      const nameKey = normalizeTitleKey(item.name || item.title || '');
+      const local = nameKey ? localSeriesNames.get(nameKey) : null;
+      if (local) {
+        absorb(local, item);
+        return false;
+      }
+      return true;
+    }
+    const titleKey = normalizeTitleKey(item.title || item.display_title || item.name || '');
+    if (titleKey && localSeriesNames.has(titleKey)) return false;
+    if (titleKey && localBookKeys.has(localBookKey(item))) return false;
+    return true;
+  });
 }
 
 /**
