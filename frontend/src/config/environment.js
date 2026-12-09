@@ -27,6 +27,14 @@ const getBackendURL = () => {
     }
     return nativeURL;
   }
+  // Page ouverte via le tunnel Cloudflare : même origine, le proxy de dev
+  // envoie le catalogue sur ce PC et le reste de l'API sur Render.
+  if (
+    typeof window !== 'undefined' &&
+    /\.trycloudflare\.com$/i.test(window.location.hostname)
+  ) {
+    return window.location.origin;
+  }
   if (typeof window !== 'undefined' && window.location.hostname.includes('emergentagent.com')) {
     return window.location.origin;
   }
